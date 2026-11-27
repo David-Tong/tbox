@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+    echo "Usage: $0 run [--name NAME] [--memory SIZE] [--cpus PERCENT] [--pids COUNT] ROOTFS -- COMMAND [ARG...]" >&2
+    exit 2
+}
+
+[[ ${1-} == run ]] || usage
+shift
+
+name=tbox
+memory=
+cpus=
+pids=
+
+while (( $# )); do
+    case $1 in
+        --name|--memory|--cpus|--pids)
+            (( $# >= 2 )) || usage
+            case $1 in
+                --name)
+                    name=$2
+                    ;;
+                --memory)
+                    memory=$2
+                    ;;
+                --cpus)
+                    cpus=$2
+                    ;;
+                --pids)
+                    pids=$2
+                    ;;
+            esac
+            shift 2
+            ;;
+        --*)
+            usage
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+(( $# >= 3 )) || usage
+rootfs=$1
+shift
+[[ $1 == -- && $# -ge 2 ]] || usage
+shift
+
+[[ $name =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ && ${#name} -le 63 ]] || {
+    echo "Invalid name" >&2
+    exit 2
+}
+
+[[ -z $memory || $memory =~ ^[1-9][0-9]*[KMG]?$ ]] || {
+    echo "Invalid --memory (example: 256M)" >&2
+    exit 2
+}
+
+[[ -z $cpus || $cpus =~ ^[1-9][0-9]*$ ]] || {
+    echo "Invalid --cpus (positive integer percentage)" >&2
+    exit 2
+}
+
+[[ -z $pids || $pids =~ ^[1-9][0-9]*$ ]] || {
+    echo "Invalid --pids" >&2
+    exit 2
+}
+
+(( EUID == 0 )) || {
+    echo "Run as root" >&2
+    exit 1
+}
+
+[[ -f /sys/fs/cgroup/cgroup.controllers ]] || {
+    echo "cgroup v2 is required" >&2
+    exit 1
+}
+
+props=()
+[[ -z $memory ]] || props+=(--property="MemoryMax=$memory")
+[[ -z $cpus ]] || props+=(--property="CPUQuota=$cpus%")
+[[ -z $pids ]] || props+=(--property="TasksMax=$pids")
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+exec systemd-run --quiet --scope "${props[@]}" -- \
+    bash "$script_dir/namespace" run --name "$name" "$rootfs" -- "$@"

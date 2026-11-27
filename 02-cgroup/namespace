@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# A minimal, foreground-only namespace demonstration. Run on Linux as root.
+set -Eeuo pipefail
+
+if [[ ${1-} == --inside ]]; then
+    if (( $# < 4 )); then
+        echo "Internal error: missing rootfs or command" >&2
+        exit 2
+    fi
+    rootfs=$2
+    container_name=$3
+    shift 3
+    mount --make-rprivate /
+    mount --bind "$rootfs" "$rootfs"
+    mount -t proc proc "$rootfs/proc"
+    hostname "$container_name"
+    # The mount namespace disappears when this process and its children exit.
+    exec chroot "$rootfs" "$@"
+fi
+
+if [[ ${1-} != run || $# -lt 4 ]]; then
+    echo "Usage: sudo $0 run [--name NAME] ROOTFS -- COMMAND [ARG...]" >&2
+    exit 2
+fi
+shift
+container_name=tbox
+if [[ ${1-} == --name ]]; then
+    if (( $# < 2 )); then
+        echo "Expected a value after --name" >&2
+        exit 2
+    fi
+    container_name=$2
+    shift 2
+fi
+if [[ ! $container_name =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ || ${#container_name} -gt 63 ]]; then
+    echo "Invalid name: use 1-63 letters, digits or hyphens, starting and ending with a letter or digit" >&2
+    exit 2
+fi
+if (( $# < 3 )); then
+    echo "Expected ROOTFS -- COMMAND [ARG...]" >&2
+    exit 2
+fi
+rootfs=$1
+shift
+if [[ ${1-} != -- || $# -lt 2 ]]; then
+    echo "Expected -- followed by a command" >&2
+    exit 2
+fi
+shift
+if (( EUID != 0 )); then
+    echo "tbox must run as root" >&2
+    exit 1
+fi
+if ! rootfs=$(realpath -e -- "$rootfs"); then
+    echo "Cannot resolve ROOTFS" >&2
+    exit 1
+fi
+if [[ $rootfs == / || ! -d $rootfs || ! -d $rootfs/proc || -L $rootfs/proc ]]; then
+    echo "ROOTFS must be a directory other than / containing a real proc directory" >&2
+    exit 1
+fi
+script=$(realpath -e -- "$0")
+exec unshare --mount --uts --ipc --net --pid --fork --kill-child \
+    "$script" --inside "$rootfs" "$container_name" "$@"

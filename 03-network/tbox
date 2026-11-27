@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+    echo "Usage: $0 run [--name NAME] [--memory SIZE] [--cpus PERCENT] [--pids COUNT] --interface IFACE ROOTFS -- COMMAND [ARG...]" >&2
+    exit 2
+}
+
+[[ ${1-} == run ]] || usage
+shift
+
+name=tbox
+memory=
+cpus=
+pids=
+interface=
+
+while (( $# )); do
+    case $1 in
+        --name|--memory|--cpus|--pids|--interface)
+            (( $# >= 2 )) || usage
+            case $1 in
+                --name)
+                    name=$2
+                    ;;
+                --memory)
+                    memory=$2
+                    ;;
+                --cpus)
+                    cpus=$2
+                    ;;
+                --pids)
+                    pids=$2
+                    ;;
+                --interface)
+                    interface=$2
+                    ;;
+            esac
+            shift 2
+            ;;
+        --*)
+            usage
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+(( $# >= 3 )) || usage
+rootfs=$1
+shift
+[[ $1 == -- && $# -ge 2 ]] || usage
+shift
+
+[[ $name =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ && ${#name} -le 63 ]] || {
+    echo "Invalid name" >&2
+    exit 2
+}
+
+[[ -z $memory || $memory =~ ^[1-9][0-9]*[KMG]?$ ]] || {
+    echo "Invalid --memory (example: 256M)" >&2
+    exit 2
+}
+
+[[ -z $cpus || $cpus =~ ^[1-9][0-9]*$ ]] || {
+    echo "Invalid --cpus (positive integer percentage)" >&2
+    exit 2
+}
+
+[[ -z $pids || $pids =~ ^[1-9][0-9]*$ ]] || {
+    echo "Invalid --pids" >&2
+    exit 2
+}
+
+[[ -n $interface && $interface =~ ^[a-zA-Z0-9_.-]+$ && ${#interface} -le 15 ]] || {
+    echo "A valid --interface is required" >&2
+    exit 2
+}
+
+(( EUID == 0 )) || {
+    echo "Run as root" >&2
+    exit 1
+}
+
+[[ -f /sys/fs/cgroup/cgroup.controllers ]] || {
+    echo "cgroup v2 is required" >&2
+    exit 1
+}
+
+props=()
+[[ -z $memory ]] || props+=(--property="MemoryMax=$memory")
+[[ -z $cpus ]] || props+=(--property="CPUQuota=$cpus%")
+[[ -z $pids ]] || props+=(--property="TasksMax=$pids")
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+
+for tool in ip nft flock systemd-run; do
+    command -v "$tool" >/dev/null || {
+        echo "Missing command: $tool" >&2
+        exit 1
+    }
+done
+
+ip link show dev "$interface" >/dev/null || {
+    echo "Interface does not exist: $interface" >&2
+    exit 1
+}
+
+[[ $(cat /proc/sys/net/ipv4/ip_forward) == 1 ]] || {
+    echo "Enable IPv4 forwarding before running tbox" >&2
+    exit 1
+}
+
+exec 9>/run/lock/tbox-network.lock
+flock -n 9 || {
+    echo "Another tbox network session is active" >&2
+    exit 1
+}
+
+[[ -z $(ip -4 route show exact 10.231.0.0/30) ]] || {
+    echo "Subnet 10.231.0.0/30 is already routed" >&2
+    exit 1
+}
+
+id=$$
+ns="tbox-$id"
+host="tb${id}h"
+peer="tb${id}c"
+table="tbox_${id}"
+created_ns=0
+created_link=0
+created_table=0
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+
+    (( created_table == 0 )) || nft delete table ip "$table" || echo "Failed to remove nft table $table" >&2
+    (( created_link == 0 )) || ip link delete "$host" 2>/dev/null || echo "Failed to remove link $host" >&2
+    (( created_ns == 0 )) || ip netns delete "$ns" || echo "Failed to remove namespace $ns" >&2
+
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ip netns add "$ns"
+created_ns=1
+
+ip link add "$host" type veth peer name "$peer"
+created_link=1
+ip link set "$peer" netns "$ns"
+
+ip addr add 10.231.0.1/30 dev "$host"
+ip link set "$host" up
+
+ip -n "$ns" link set lo up
+ip -n "$ns" link set "$peer" name eth0
+ip -n "$ns" addr add 10.231.0.2/30 dev eth0
+ip -n "$ns" link set eth0 up
+ip -n "$ns" route add default via 10.231.0.1
+
+nft add table ip "$table"
+created_table=1
+nft add chain ip "$table" forward '{ type filter hook forward priority 0; policy accept; }'
+nft add rule ip "$table" forward iifname "$host" oifname "$interface" accept
+nft add rule ip "$table" forward iifname "$interface" oifname "$host" ct state established,related accept
+
+nft add chain ip "$table" postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'
+nft add rule ip "$table" postrouting ip saddr 10.231.0.2 oifname "$interface" masquerade
+systemd-run --quiet --scope "${props[@]}" -- \
+    ip netns exec "$ns" bash "$script_dir/namespace" \
+    run --name "$name" "$rootfs" -- "$@"
