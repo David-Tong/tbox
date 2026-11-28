@@ -8,17 +8,34 @@
 sudo bash 03-network/tbox run --name demo --memory 256M --cpus 50 --pids 128 --interface eth0 "$HOME/tbox/rootfs" -- /bin/sh
 ```
 
-假设宿主机的外网接口确实叫 `eth0`，脚本希望建立以下连接：
+假设宿主机连接外网的接口叫 `eth0`。脚本会创建一对虚拟网卡（veth），把其中一端放进容器的网络 namespace，另一端留在宿主机。容器通过这对网卡把数据交给宿主机，再由宿主机转发到外网：
 
 ```text
-容器网络 namespace                      宿主机
-┌───────────────────────┐      ┌────────────────────────────────────┐
-│ eth0  10.231.0.2/30   │ veth │ tb...h  10.231.0.1/30            │
-│ 默认网关 10.231.0.1   ├──────┤ 转发 → NAT → 外网接口 eth0        │
-└───────────────────────┘      └────────────────────────────────────┘
+容器网络 namespace                            宿主机网络 namespace
+
+  容器网卡 eth0         veth 网卡对             宿主机网卡 tb...h
+  10.231.0.2/30  <------------------------->  10.231.0.1/30
+  默认网关 10.231.0.1                                  |
+                                                       v
+                                                IPv4 转发 + NAT
+                                                       |
+                                                       v
+                                              外网接口 eth0
+                                                       |
+                                                       v
+                                                      外网
 ```
 
-两个 `eth0` 属于不同的 network namespace，可以同名；本图中左侧是容器网卡，右侧是宿主机外网网卡。
+数据从容器发往外网时，依次经过：
+
+1. 容器使用默认网关 `10.231.0.1`，从容器内的 `eth0` 发出数据包。
+2. 数据包通过 veth 到达宿主机端 `tb...h`；这个名字中的 `...` 代表脚本使用的进程 ID。
+3. 宿主机转发数据包，并通过 NAT 伪装源地址，再从宿主机的外网接口 `eth0` 发出。
+4. 返回的数据包沿相反方向经过宿主机和 veth，回到容器。
+
+图中的 `tb...h` 是宿主机这一端的网卡名称示意，三个点不是实际名称的一部分。脚本用当前进程 ID 生成 veth 两端的名字：假设进程 ID 是 `1234`，宿主机端叫 `tb1234h`（`h` 表示 host），容器端最初叫 `tb1234c`（`c` 表示 container）。容器端移入网络 namespace 后会改名为 `eth0`。这两个接口是一对，数据从一端发出，会从另一端收到。
+
+图中有两个叫 `eth0` 的接口：左边是容器内的虚拟网卡，右边是宿主机连接外网的接口。它们位于不同的网络 namespace，因此可以同名；`--interface eth0` 指的是右边的宿主机接口。
 
 ### 1. 解析参数和资源限制
 
@@ -44,7 +61,7 @@ sudo bash 03-network/tbox run --name demo --memory 256M --cpus 50 --pids 128 --i
 ### 2. 检查运行环境
 
 ```bash
-for tool in ip nft flock systemd-run; do
+for tool in ip nft flock; do
     command -v "$tool" >/dev/null || {
         echo "Missing command: $tool" >&2
         exit 1
@@ -88,6 +105,15 @@ flock -n 9 || {
 1. `exec 9>...` 打开锁文件，并把文件描述符 9 保持在当前 shell 中。
 2. `flock -n 9` 尝试获取锁；`-n` 表示拿不到就立即失败，不等待。
 3. `ip -4 route show exact ...` 查询宿主机是否已有**完全相同的路由**。输出非空就退出。
+
+路由检查这行可以从里向外读：
+
+- `ip -4 route show exact 10.231.0.0/30` 查询 IPv4 路由表中目标**恰好为**该网段的路由；`-4` 指 IPv4，`exact` 表示精确匹配。
+- `$(...)` 执行查询，并将命令的输出放到当前位置。
+- `[[ -z ... ]]` 判断输出是否为空：没有匹配的路由时条件为真；有输出时条件为假。
+- `|| { ...; }` 表示条件为假时执行后面的代码块：打印提示，并以退出码 1 结束脚本。
+
+例如，查询返回 `10.231.0.0/30 dev eth0` 时，输出非空，脚本就会退出。这里判断的是查询的**输出**；脚本并未单独检查 `ip` 查询是否执行成功。
 
 锁用于协调遵循同一锁文件的脚本实例，不能阻止其他程序使用该网段。精确查询也不能发现所有重叠网段；运行前仍要检查 VPN 和其他主机路由。
 
@@ -193,9 +219,11 @@ nft add rule ip "$table" postrouting ip saddr 10.231.0.2 oifname "$interface" ma
 ### 9. 带资源限制启动容器
 
 ```bash
-systemd-run --quiet --scope "${props[@]}" -- \
-    ip netns exec "$ns" bash "$script_dir/namespace" \
-    run --name "$name" "$rootfs" -- "$@"
+bash "$script_dir/cgroup" run --netns "$ns" "${cgroup_args[@]}" "$@"
+
+# cgroup ??
+exec systemd-run --quiet --scope "${props[@]}" -- \
+    ip netns exec "$netns" bash "$script_dir/namespace" run --name "$name" "$rootfs" -- "$@"
 ```
 
 从左到右看：

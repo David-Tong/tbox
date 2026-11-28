@@ -9,37 +9,23 @@ usage() {
 [[ ${1-} == run ]] || usage
 shift
 
-name=tbox
-memory=
-cpus=
-pids=
 interface=
+cgroup_args=()
 
 while (( $# )); do
     case $1 in
-        --name|--memory|--cpus|--pids|--interface)
+        --interface)
             (( $# >= 2 )) || usage
-            case $1 in
-                --name)
-                    name=$2
-                    ;;
-                --memory)
-                    memory=$2
-                    ;;
-                --cpus)
-                    cpus=$2
-                    ;;
-                --pids)
-                    pids=$2
-                    ;;
-                --interface)
-                    interface=$2
-                    ;;
-            esac
+            interface=$2
             shift 2
             ;;
-        --*)
+        --netns)
             usage
+            ;;
+        --*)
+            (( $# >= 2 )) || usage
+            cgroup_args+=("$1" "$2")
+            shift 2
             ;;
         *)
             break
@@ -48,30 +34,6 @@ while (( $# )); do
 done
 
 (( $# >= 3 )) || usage
-rootfs=$1
-shift
-[[ $1 == -- && $# -ge 2 ]] || usage
-shift
-
-[[ $name =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ && ${#name} -le 63 ]] || {
-    echo "Invalid name" >&2
-    exit 2
-}
-
-[[ -z $memory || $memory =~ ^[1-9][0-9]*[KMG]?$ ]] || {
-    echo "Invalid --memory (example: 256M)" >&2
-    exit 2
-}
-
-[[ -z $cpus || $cpus =~ ^[1-9][0-9]*$ ]] || {
-    echo "Invalid --cpus (positive integer percentage)" >&2
-    exit 2
-}
-
-[[ -z $pids || $pids =~ ^[1-9][0-9]*$ ]] || {
-    echo "Invalid --pids" >&2
-    exit 2
-}
 
 [[ -n $interface && $interface =~ ^[a-zA-Z0-9_.-]+$ && ${#interface} -le 15 ]] || {
     echo "A valid --interface is required" >&2
@@ -83,24 +45,16 @@ shift
     exit 1
 }
 
-[[ -f /sys/fs/cgroup/cgroup.controllers ]] || {
-    echo "cgroup v2 is required" >&2
-    exit 1
-}
-
-props=()
-[[ -z $memory ]] || props+=(--property="MemoryMax=$memory")
-[[ -z $cpus ]] || props+=(--property="CPUQuota=$cpus%")
-[[ -z $pids ]] || props+=(--property="TasksMax=$pids")
-
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 
-for tool in ip nft flock systemd-run; do
+for tool in ip nft flock; do
     command -v "$tool" >/dev/null || {
         echo "Missing command: $tool" >&2
         exit 1
     }
 done
+
+bash "$script_dir/cgroup" --check run --netns tbox-check "${cgroup_args[@]}" "$@"
 
 ip link show dev "$interface" >/dev/null || {
     echo "Interface does not exist: $interface" >&2
@@ -171,6 +125,4 @@ nft add rule ip "$table" forward iifname "$interface" oifname "$host" ct state e
 
 nft add chain ip "$table" postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'
 nft add rule ip "$table" postrouting ip saddr 10.231.0.2 oifname "$interface" masquerade
-systemd-run --quiet --scope "${props[@]}" -- \
-    ip netns exec "$ns" bash "$script_dir/namespace" \
-    run --name "$name" "$rootfs" -- "$@"
+bash "$script_dir/cgroup" run --netns "$ns" "${cgroup_args[@]}" "$@"
