@@ -1,6 +1,6 @@
 # 第三步：虚拟网卡与网络转发
 
-在第二步基础上，通过 veth 连接容器和宿主机，用临时 nftables 规则为容器配置 IPv4 转发和源地址伪装。详细流程见 [代码阅读指南](CODE.md)。
+在第二步基础上，通过 veth 连接容器和宿主机，用临时 nftables 规则为容器配置 IPv4 转发和源地址伪装。详细流程见 [代码阅读指南](CODE.md)，命令用法见 [nftables 命令参考](NFTABLES-REF.md)。
 
 需要 systemd、cgroup v2、root、`ip`（iproute2）、`nft`、`flock`、第一步所需工具和已准备的 rootfs。容器命令和所需动态库必须在 rootfs 中。仅用于可信代码及可控的实验主机。
 

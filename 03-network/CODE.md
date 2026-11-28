@@ -106,6 +106,10 @@ flock -n 9 || {
 2. `flock -n 9` 尝试获取锁；`-n` 表示拿不到就立即失败，不等待。
 3. `ip -4 route show exact ...` 查询宿主机是否已有**完全相同的路由**。输出非空就退出。
 
+为什么检查宿主机的路由？实验会用一对 veth 连接宿主机和新的 network namespace：宿主机端配置 `10.231.0.1/30`，namespace 端配置 `10.231.0.2/30`。宿主机端的地址作为 namespace 的默认网关，让发往其他网络的数据包先到达宿主机，再由宿主机转发。配置宿主机端地址时，内核通常还会自动添加 `10.231.0.0/30` 的直连路由，使宿主机知道通过这条 veth 到达 namespace，包括将外部返回的数据包送回去。
+
+因此，实验开始前要检查宿主机是否已有相同网段的路由，避免与现有网络发生路由冲突。这里是检查已有路由，并不是要求用户事先手动配置这条路由；实验稍后配置地址时会生成它。
+
 路由检查这行可以从里向外读：
 
 - `ip -4 route show exact 10.231.0.0/30` 查询 IPv4 路由表中目标**恰好为**该网段的路由；`-4` 指 IPv4，`exact` 表示精确匹配。
@@ -172,7 +176,16 @@ ip link set "$peer" netns "$ns"
 
 第一行创建名为 `$ns` 的 network namespace，并在成功后设置清理标记。
 
-第二行创建一对 veth。可以把 veth 想成一根两端都是网卡的虚拟网线：一端发出的数据从另一端收到。第三行把 `$peer` 端移入新 namespace；`$host` 端留在宿主机。
+`ip link add "$host" type veth peer name "$peer"` 创建一对相连的虚拟网卡，分别命名为 `$host` 和 `$peer`。可以把它们想成一根虚拟网线的两端：从一端发出的数据会从另一端收到。刚创建时，两端都在宿主机的网络命名空间中。`created_link=1` 记录创建成功，以便退出时清理。
+
+`ip link set "$peer" netns "$ns"` 把 `$peer` 移入新 namespace，`$host` 留在宿主机；移动后两端仍然相连：
+
+```text
+宿主机                         新 namespace
+$host  <---- 虚拟连接 ---->  $peer
+```
+
+后续脚本会把 `$peer` 重命名为 `eth0`，并给两端配置地址。这样 namespace 内的程序可以通过 `eth0` 把数据发送给宿主机，再由宿主机转发到外部网络。
 
 ### 7. 配置地址、网卡和路由
 
@@ -186,16 +199,41 @@ ip -n "$ns" link set eth0 up
 ip -n "$ns" route add default via 10.231.0.1
 ```
 
-没有 `-n` 的前两行配置宿主机侧：设置 `10.231.0.1/30` 并启用网卡。后面 `ip -n "$ns"` 在新 network namespace 中执行操作：
+逐条来看：
 
-1. 启用 loopback（`lo`）。
-2. 把移入的 veth 改名为 `eth0`。
-3. 给它设置 `10.231.0.2/30` 并启用。
-4. 设置默认路由，经由宿主机侧地址 `10.231.0.1` 发送非本地流量。
+1. `ip addr add 10.231.0.1/30 dev "$host"`：给宿主机侧的 veth 网卡 `$host` 添加 IPv4 地址 `10.231.0.1`，`/30` 指定子网前缀长度。内核通常会同时添加通往 `10.231.0.0/30` 的直连路由。
+2. `ip link set "$host" up`：启用宿主机侧网卡，使它能够收发数据。
+3. `ip -n "$ns" link set lo up`：在 `$ns` 指定的 network namespace 中启用回环接口 `lo`。创建 network namespace 时，内核会自动创建属于它的 `lo`，但该接口默认处于关闭状态，所以需要在这里启用。namespace 内的程序访问 `127.0.0.1` 时，流量留在该 namespace 内，不经过 veth；启用它也不会影响宿主机的 `lo`。后续命令中的 `-n "$ns"` 也表示在这个 namespace 中操作。
+4. `ip -n "$ns" link set "$peer" name eth0`：把已移入 namespace 的 veth 端 `$peer` 重命名为 `eth0`，方便在 namespace 内使用。
+5. `ip -n "$ns" addr add 10.231.0.2/30 dev eth0`：给 namespace 内的 `eth0` 添加地址 `10.231.0.2/30`。它与宿主机端的 `10.231.0.1/30` 处于同一子网，因此可以通过 veth 直接通信。
+6. `ip -n "$ns" link set eth0 up`：启用 namespace 内的 `eth0`，使这一端能够收发数据。
+7. `ip -n "$ns" route add default via 10.231.0.1`：在 namespace 中添加默认路由。当目标没有匹配到更具体的路由时，将数据包交给下一跳 `10.231.0.1`，也就是宿主机的 veth 端。
 
-路由负责决定下一跳；它本身不会打开宿主机转发、配置防火墙或 DNS。
+veth 把 namespace 的 `eth0` 和宿主机侧网卡连接起来。两端都已启用并配置了同一子网的地址，因此 namespace 可以通过这条链路到达宿主机的 `10.231.0.1`。为 `eth0` 配置 `10.231.0.2/30` 时，内核通常会自动添加通往 `10.231.0.0/30` 的直连路由，指向 `eth0`。
+
+两个网卡分别属于不同的 network namespace，各自的 IP 地址配置在对应 namespace 的网卡上。虽然网络环境隔离，veth 两端仍然相连，可以像用网线连接的两台机器一样通信：
+
+```text
+新 namespace                         宿主机的网络 namespace
+eth0                                $host
+10.231.0.2/30  <---- veth 连接 --->  10.231.0.1/30
+```
+
+每个 veth 网卡本身只属于一个 namespace；跨越 namespace 的是这对网卡之间的连接关系。内核知道它们互为对端，会将一端发出的帧交给另一端。
+
+每个 namespace 只使用自己的网卡和路由表，不需要知道对方 namespace 的存在。例如，tbox 通过 `eth0` 发出询问谁拥有 `10.231.0.1` 的 ARP 请求，宿主机侧的 `$host` 收到后，由宿主机网络协议栈识别并回复。tbox 收到回复后，就可以向宿主机侧的 MAC 地址发送数据帧。
+
+默认路由选中 `10.231.0.1` 作为下一跳后，内核通过直连路由确定从 `eth0` 发出，并通过 ARP 获取宿主机 veth 端的 MAC 地址。数据帧从 `eth0` 发出后，由相连的宿主机 veth 端收到。下一跳是 `10.231.0.1`，但 IP 数据包的目标地址仍是原来的地址。
 
 ### 8. 添加转发和 NAT 规则
+
+`nft` 是配置 Linux 内核中 nftables 的命令行工具，可以用来匹配和处理网络数据包，例如过滤流量或进行网络地址转换（NAT）。本实验用它配置宿主机的转发和源地址伪装规则。
+
+**nftables 和 iptables 的关系：**两者都是配置 Linux 网络包过滤和 NAT 的工具体系，都通过内核的 Netfilter 机制处理数据包。iptables 是较早的体系；nftables 是后来的替代方案，使用 `nft` 命令管理规则。系统中的 `iptables` 命令可能使用传统的 `iptables-legacy` 后端，也可能使用基于 nftables 的 `iptables-nft` 兼容后端；可以用 `iptables --version` 查看。两者的规则都可能影响实验流量：本脚本的链接受数据包，并不保证宿主机其他链也会接受它。
+
+nftables 将配置组织为三个层次：**表（table）**包含链，**链（chain）**包含规则，**规则（rule）**指定匹配条件和处理动作。基础链通过 hook 连接到数据包处理过程中的位置；例如 `forward` 对应宿主机转发数据包的位置，`postrouting` 对应路由之后、数据包离开之前的位置。
+
+下面的命令依次创建表、链和规则：
 
 ```bash
 nft add table ip "$table"
@@ -208,13 +246,158 @@ nft add chain ip "$table" postrouting '{ type nat hook postrouting priority srcn
 nft add rule ip "$table" postrouting ip saddr 10.231.0.2 oifname "$interface" masquerade
 ```
 
-`nft add table ip` 为本次运行新建独立的 IPv4 表；成功后记录标记，供退出时删除。
+下面按创建顺序拆解。这里的 `ip` 是 nftables 的地址族，表示 IPv4，并不是 `ip` 命令；`"$table"` 等是 shell 变量，双引号保证变量值作为一个参数传递。
 
-`forward` 链处理经过宿主机转发的数据包。两条规则分别匹配从容器侧到外网接口的流量，以及从外网接口回到容器侧、属于已建立或相关连接的流量。
+#### 创建表和转发链
 
-这个链的默认策略是 `accept`，并不会限制其他转发流量。其他 nftables/iptables 链和宿主机防火墙仍可能拒绝流量；此脚本不是完整的宿主机防火墙策略。
+结果：创建一个 IPv4 规则表和接入宿主机转发路径的基础链，后续转发规则放在这个链里。
 
-`postrouting` 是数据包离开前的处理位置。`masquerade` 对匹配的容器源地址做源地址伪装，使外部看到的来源通常是出口接口地址。它不创建从外网主动访问容器的端口映射；DNS 也不由此配置。
+```bash
+nft add table ip "$table"
+created_table=1
+nft add chain ip "$table" forward '{ type filter hook forward priority 0; policy accept; }'
+```
+
+| 部分 | 含义 |
+| --- | --- |
+| `nft add table` | 创建表，作为链和规则的容器。 |
+| `ip "$table"` | 指定 IPv4 地址族和脚本生成的表名。 |
+| `created_table=1` | shell 赋值，记录表已创建，供退出时清理使用；不是 nft 命令。 |
+| `nft add chain ip "$table" forward` | 在该 IPv4 表中创建名为 `forward` 的链。 |
+| `type filter` | 指定过滤类型的基础链。 |
+| `hook forward` | 将链接入宿主机转发数据包的处理点。 |
+| `priority 0` | 设置本链在 `forward` hook 上的优先级为 `0`，也可写作 `filter`。同一 hook 上数值越小的链越先执行；相同优先级的链不应依赖执行顺序。 |
+| `policy accept` | 包到达链末尾时默认接受。 |
+
+单引号让 shell 将花括号和分号作为链定义传给 `nft`。
+
+#### 容器到外网的转发规则
+
+结果：接受从容器 veth 进入宿主机、并从指定外网接口发出的转发流量。
+
+```bash
+nft add rule ip "$table" forward iifname "$host" oifname "$interface" accept
+```
+
+| 部分 | 含义 |
+| --- | --- |
+| `nft` | 调用 nftables 管理工具。 |
+| `add rule` | 向链的末尾添加一条规则。 |
+| `ip` | 指定 IPv4 地址族；`ip6` 用于 IPv6，`inet` 可用于两者。 |
+| `"$table"` | 表名，由脚本生成。 |
+| `forward` | 要添加规则的链名。 |
+| `iifname "$host"` | 匹配宿主机的入接口名，即宿主机一侧的 veth。 |
+| `oifname "$interface"` | 匹配路由选出的出口接口名。 |
+| `accept` | 两个条件都匹配时接受该包。 |
+
+接口方向从宿主机角度看：容器发出的包从 `$host` 进入宿主机，再由路由选中的 `$interface` 发出。
+
+`$interface` 是脚本变量，不是 shell 的默认变量；它的值由运行 `tbox` 时的 `--interface` 参数指定。例如传入 `--interface eth0`，这里就匹配 `oifname "eth0"`。该参数只指定规则要匹配的接口，实际出口由宿主机路由表决定；只有路由选出的出口与指定接口一致，才满足这个条件。
+
+#### 外网到容器的响应规则
+
+结果：接受从外网接口进入、发往容器 veth 且属于已有连接或相关连接的响应流量。
+
+```bash
+nft add rule ip "$table" forward iifname "$interface" oifname "$host" ct state established,related accept
+```
+
+| 部分 | 含义 |
+| --- | --- |
+| `nft add rule` | 添加规则。 |
+| `ip "$table" forward` | 指定 IPv4 地址族、表名和链名。 |
+| `iifname "$interface"` | 入接口是宿主机的外网接口。 |
+| `oifname "$host"` | 出接口是宿主机一侧的 veth。 |
+| `ct state` | 按连接跟踪状态匹配。 |
+| `established,related` | 匹配已有连接的流量或与已有连接相关的流量。 |
+| `accept` | 所有匹配条件成立时接受该包。 |
+
+例如，容器请求外部服务器后，服务器的响应可以匹配 `established`；`related` 包括与连接相关的某些 ICMP 错误。外部主动发起的新连接通常是 `new`，不会匹配这条规则，但本链默认策略仍为 `accept`，因此不能仅凭此规则认为新连接会被阻止。
+
+#### 创建源 NAT 链
+
+结果：创建一个接入数据包出口前处理点的 NAT 基础链，后续源地址转换规则放在这个链里。
+
+可以把这个 NAT 链想成**快递出门前的寄件地址修改处**：创建链只是设立处理位置，下一步添加 `masquerade` 规则才规定如何修改地址。
+
+假设容器要访问外部服务器：
+
+- 容器地址：`10.231.0.2`
+- 宿主机出口地址：`192.168.1.10`
+- 外部服务器地址：`203.0.113.20`
+
+容器发出的包，刚到宿主机时像一封信：
+
+```text
+寄件地址：10.231.0.2
+收件地址：203.0.113.20
+```
+
+宿主机查路由后，数据包在离开前经过 `postrouting`。下一步的 `masquerade` 规则会把匹配数据包的寄件地址改成出口接口的地址，发出去时变成：
+
+```text
+寄件地址：192.168.1.10
+收件地址：203.0.113.20
+```
+
+服务器回复 `192.168.1.10` 时，宿主机的连接跟踪记录会帮助它把回复的目标地址转换回 `10.231.0.2`，再送给容器。
+
+```bash
+nft add chain ip "$table" postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'
+```
+
+| 部分 | 含义 |
+| --- | --- |
+| `nft add chain` | 创建链。 |
+| `ip "$table"` | 指定 IPv4 地址族和表名。 |
+| `postrouting` | 新链的名称；这个名称由脚本选择。 |
+| `'{ ... }'` | 花括号包围链定义；外层单引号使 shell 原样传递其中的分号等字符。 |
+| `type nat` | 指定 NAT 类型的基础链。 |
+| `hook postrouting` | 将链接入路由决定之后、包离开之前的处理点。 |
+| `priority srcnat` | 设置本链在 `postrouting` hook 上的优先级；`srcnat` 对应数值 `100`。同一 hook 上数值越小的链越先执行；相同优先级的链不应依赖执行顺序。 |
+| `policy accept` | 包到达链末尾时默认接受。 |
+
+#### 添加地址伪装规则
+
+结果：容器通过指定出口访问外网时，源地址被转换为宿主机出口接口的地址，响应可通过连接跟踪转换回来。
+
+```bash
+nft add rule ip "$table" postrouting ip saddr 10.231.0.2 oifname "$interface" masquerade
+```
+
+| 部分 | 含义 |
+| --- | --- |
+| `nft add rule` | 添加规则。 |
+| 第一个 `ip` | 指定包含目标表的 IPv4 地址族。 |
+| `"$table" postrouting` | 指定表名和链名。 |
+| 第二个 `ip saddr 10.231.0.2` | 匹配 IPv4 包的源地址为容器地址 `10.231.0.2`。 |
+| `oifname "$interface"` | 匹配指定的出口接口。 |
+| `masquerade` | 对匹配的连接进行源地址伪装，使用出口接口的地址。 |
+
+连接的第一个包用于选择 NAT 映射，后续包使用连接跟踪保存的映射。外部服务器看到的源地址是宿主机出口地址；响应到达时，连接跟踪执行反向转换，使包能够被路由回容器。必要时 NAT 也会转换传输层端口。
+
+响应为什么能回到容器？虽然只配置了 `postrouting` 源 NAT 规则，内核会利用连接跟踪保存的映射自动进行反向转换。例如前面的地址对应关系如下：
+
+```text
+请求转换前：10.231.0.2   → 203.0.113.20
+请求转换后：192.168.1.10 → 203.0.113.20
+
+响应转换前：203.0.113.20 → 192.168.1.10
+响应转换后：203.0.113.20 → 10.231.0.2
+```
+
+响应从宿主机外网接口进入后，在 `prerouting` 阶段、路由查找之前，NAT 根据连接跟踪记录将目标地址恢复为 `10.231.0.2`，不需要另写一条 `prerouting` NAT 规则。接着宿主机查路由：给宿主机 veth 配置 `10.231.0.1/30` 时，内核通常会添加 `10.231.0.0/30` 的直连路由，因此目标 `10.231.0.2` 对应的出口是宿主机 veth。响应再经过 `forward` 链，由 veth 送回容器；上面的反方向规则匹配 `established,related` 状态的流量。
+
+```text
+外部服务器 → 外网接口 → prerouting（反向 NAT）→ 路由查找
+           → forward → 宿主机 veth → 容器
+```
+
+**配置完成后的效果：**当宿主机已启用 IPv4 转发、路由选中的出口与 `$interface` 一致，且其他防火墙规则允许时，容器可以通过宿主机访问外部 IPv4 网络。容器发出的包从 veth 到达宿主机，经 `forward` 链后由 `postrouting` 链做源地址伪装；外部服务器看到的是宿主机出口地址。响应到达后，连接跟踪恢复容器地址，宿主机再通过 veth 将响应转发回容器。
+
+转发链的默认策略是 `accept`，并不会限制其他转发流量。其他 nftables/iptables 链和宿主机防火墙仍可能拒绝流量；此脚本不是完整的宿主机防火墙策略。
+
+`masquerade` 不创建从外网主动访问容器的端口映射；DNS 也不由此配置。
 
 ### 9. 带资源限制启动容器
 
