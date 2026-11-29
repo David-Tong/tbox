@@ -35,6 +35,22 @@ sudo nft -a list chain ip mytable forward  # 同时显示规则 handle
 
 `handle` 是内核分配的对象标识，可用于指定要删除或插入位置附近的规则。执行修改前应重新查询，不要假定 handle 固定不变。
 
+## 用 strace 查看系统调用
+
+`strace` 可以观察 `nft` 与内核交互时发出的系统调用。完整跟踪会包含 `openat`、`mmap`、`read` 等程序启动和文件访问调用；如果只想看与内核的网络通信，可以先筛选：
+
+```bash
+sudo strace -f -s 256 -e trace=network nft list ruleset
+```
+
+`-f` 跟踪子进程，`-s 256` 增加显示的字符串长度，`-e trace=network` 只显示网络相关的系统调用。还可以进一步指定调用名称：
+
+```bash
+sudo strace -f -s 256 -e trace=socket,bind,sendto,sendmsg,recvfrom,recvmsg nft list ruleset
+```
+
+重点查看 `socket(AF_NETLINK, ..., NETLINK_NETFILTER)` 以及后续的发送、接收调用：`nft` 通过 Netlink 向内核发送请求并接收响应。实际调用和输出会因版本及操作而异，指定调用名称可能遗漏其他相关调用。需要完整记录时，去掉 `-e trace=...`，并可加 `-o /tmp/nft.strace` 保存跟踪结果。`strace` 展示的是用户态发起的系统调用，并不直接展示内核内部函数；执行 `add`、`delete` 等命令时仍会实际修改规则。
+
 ## 表、链和规则
 
 下面创建独立的示例表和转发基础链：

@@ -1,111 +1,139 @@
-# Bash 版 tbox
+# 第一步：Namespace 与根文件系统
 
-想了解脚本的实现过程，请阅读 [tbox 代码阅读指南](CODE.md)。
+本版本使用 Linux namespace 和 `chroot`，为前台命令提供独立的进程、主机名、挂载、IPC 和网络视图。实现详见 [代码阅读指南](CODE.md)。
 
+这是教学示例，只运行可信代码：它没有 user namespace，容器内 root 仍是宿主机 root，不是安全沙箱。rootfs 不会被复制，容器对文件的修改会保留在宿主机上。
 
-这是一个用于学习 Linux namespace 和 `chroot` 的最小容器运行器。它以前台方式启动一条命令，通过几个 Linux namespace 改变该命令看到的进程、主机名、网络和挂载视图。
+## 准备环境
 
-它是教学示例，不是生产容器运行时或安全沙箱。**仅使用可信的 rootfs 和命令**：容器内的 root 仍然是宿主机的 root，没有 user namespace 或其他完整的安全防护。
+需要 Linux、root 权限、Bash、`unshare`、`mount`、`chroot`、`hostname`、`realpath`，以及允许创建 namespace 和挂载的内核及安全策略。Windows 需要 Linux 环境，Git Bash 本身不提供这些功能。
 
-## 运行环境
+在**宿主机终端**准备与宿主机架构兼容的 rootfs。以 Ubuntu 为例：
 
-- Linux 主机；示例以 Ubuntu 为参考。Windows 上需要使用 Linux 环境，单独的 Git Bash 不能提供 Linux namespace。
-- Bash 和 root 权限。
-- `unshare`、`mount`、`chroot`、`hostname`、`realpath` 等命令。Ubuntu 上通常由 util-linux、coreutils 和 hostname 等软件包提供。
-- 内核和宿主机安全策略允许创建所需 namespace 和执行挂载。在受限的容器或虚拟环境中，即使是 root 也可能没有足够权限。
-- 一个与宿主机架构兼容的 Linux rootfs，包含真实的 `proc` 目录、要运行的程序，以及程序依赖的解释器和动态库。
+```bash
+sudo apt update
+sudo apt install debootstrap
+mkdir -p "$HOME/tbox"
+sudo debootstrap jammy "$HOME/tbox/rootfs"
+sudo test -d "$HOME/tbox/rootfs/proc" && echo "proc 目录存在"
+sudo test -x "$HOME/tbox/rootfs/bin/bash" && echo "bash 存在"
+```
 
-## 准备 rootfs
+rootfs 必须是除宿主机 `/` 以外的目录，并包含真实的 `proc` 目录、目标程序和依赖。文件存在不保证解释器或动态库齐全。建议使用专门的实验目录；第一、二步不配置联网，所需软件需提前准备。
 
-rootfs 是作为容器根目录使用的目录，不是 Docker 镜像。在 Ubuntu 主机上，可以使用 `debootstrap` 下载并安装一个最小的 Ubuntu 文件系统。以下示例使用 Ubuntu 22.04（代号 `jammy`）。
+## 启动
 
-1. 安装 `debootstrap`：
-
-   ```bash
-   sudo apt update
-   sudo apt install debootstrap
-   ```
-
-2. 创建 rootfs。该过程需要联网，并需要足够的磁盘空间：
-
-   ```bash
-   mkdir -p "$HOME/tbox"
-   sudo debootstrap jammy "$HOME/tbox/rootfs"
-   ```
-
-   其中 `jammy` 是发行版代号，`$HOME/tbox/rootfs` 是当前用户主目录下的目标目录。`$HOME` 在调用 `sudo` 前由当前 shell 展开；默认使用宿主机架构。这里的实验目录与代码仓库分开。
-
-3. 检查基本目录和 shell：
-
-   ```bash
-   sudo test -d "$HOME/tbox/rootfs/proc" && echo "proc 目录存在"
-   sudo test -x "$HOME/tbox/rootfs/bin/sh" && echo "shell 存在"
-   ```
-
-   `/proc` 必须是 rootfs 内已有的真实目录，不能是符号链接。检查 shell 存在并不能保证其依赖完整；如果动态加载器或库缺失，启动仍会失败。
-
-请将这个目录专门用于实验：**容器中对 rootfs 的修改会直接保留在宿主机上**。运行器拒绝将宿主机的 `/` 作为 rootfs。准备或更新软件包需要在容器外进行；本示例启动的容器没有配置联网。
-
-仓库中已有这个最小脚本，但目前只做过 Bash 语法检查，尚未在 Linux 上验证实际的 namespace 和挂载行为。
-
-## 如何观察隔离
-
-在容器内执行 `hostname` 和 `echo $$`，可以观察新的主机名和 PID 视图。`/proc` 是在新 PID namespace 内挂载的，因此提供该 namespace 的进程视图。如果 rootfs 内有 `ps`，可以运行 `ps -ef` 查看进程。
-
-network namespace 独立，但脚本不会配置网卡、路由或启用 loopback，因此不应期待网络连接。mount namespace 的挂载表独立，但这不意味着 rootfs 的文件内容是副本。
-
-## 常见问题
-
-- **提示 `Operation not permitted`**：检查是否以 root 运行，以及宿主机或外层容器是否允许 `unshare` 和挂载。
-- **提示 rootfs 或 `proc` 目录无效**：确认路径存在、不是 `/`，并且 rootfs 中的 `proc` 是目录而非符号链接。
-- **命令存在却提示无法执行或找不到文件**：检查 rootfs 架构、程序解释器、动态加载器和依赖库是否完整。
-- **容器内缺少 `ps` 等命令**：运行器不会安装软件；需要在准备 rootfs 时自行提供。
-
-## 范围和限制
-
-- 不创建 user namespace，容器内 root 与宿主机 root 使用相同的身份；也不提供 capability、seccomp 或 AppArmor 等隔离配置。
-- 不设置 cgroup 资源限制，不支持镜像、联网配置、后台运行、状态管理、日志管理或容器恢复。
-- 不复制 rootfs，也不提供写时复制；容器内的文件修改会保留。
-- 没有专门的 init 进程来统一转发信号和回收孤儿进程；由用户命令直接承担 PID 1 的特殊行为。需要复杂进程管理的程序可能无法按预期运行。
-- `chroot` 和 namespace 的组合不是安全边界；不要将宿主机敏感目录或不可信程序用于本示例。
-
-## 使用方法
-
-在仓库根目录执行。下面指定容器名称为 `demo`：
+在仓库根目录的**宿主机终端**先给脚本添加执行权限。即使用 `bash` 启动，脚本也会通过 `unshare` 再次直接执行自身：
 
 ```bash
 chmod +x 01-namespace/tbox
-sudo 01-namespace/tbox run --name demo "$HOME/tbox/rootfs" -- /bin/sh
 ```
 
-`01-namespace/tbox` 是仓库中的脚本路径；`"$HOME/tbox/rootfs"` 是宿主机上的 rootfs 目录；`/bin/sh` 是 rootfs 内要运行的 shell。
-
-命令格式：
-
-```text
-sudo 01-namespace/tbox run [--name NAME] ROOTFS -- COMMAND [ARG...]
-```
-
-- `--name NAME`：可选，必须放在 `ROOTFS` 之前，设置容器的 hostname；省略时默认为 `tbox`。名称为 1–63 个 ASCII 字母、数字或连字符，首尾必须是字母或数字。
-- `ROOTFS`：已准备好的根文件系统目录。
-- `--`：分隔 rootfs 路径和容器内要运行的命令。
-- `COMMAND [ARG...]`：容器内的可执行文件及其参数，路径从容器根目录解析。
-
-名称只用来设置 UTS hostname，不会创建 Docker 式持久记录，也不检查是否与其他运行中的容器重名。
-
-进入上面的 shell 后，可以执行：
-
-```sh
-hostname              # 显示 demo
-echo $$               # 直接启动的 shell 通常是 PID 1
-ls /proc
-exit
-```
-
-也可以不指定名称，直接运行一条命令：
+在仓库根目录的**宿主机第一个终端**运行：
 
 ```bash
-sudo 01-namespace/tbox run "$HOME/tbox/rootfs" -- /bin/sh -c 'hostname; echo "PID: $$"'
+sudo bash 01-namespace/tbox run --name demo "$HOME/tbox/rootfs" -- /bin/bash
 ```
 
-此时 hostname 默认为 `tbox`。命令和参数直接传给 `chroot`；上例中的 `-c` 字符串由容器内的 shell 解释。运行器在前台等待命令结束，通常返回命令的退出状态；如果准备阶段失败，则返回非零状态。
+格式为 `sudo bash 01-namespace/tbox run [--name NAME] ROOTFS -- COMMAND [ARG...]`。名称只设置 hostname，不创建持久记录；默认 `tbox`，长度 1–63，仅允许 ASCII 字母、数字和连字符，首尾必须是字母或数字。命令以前台方式运行。
+
+## 从宿主机和容器两侧对照
+
+保持第一个终端的容器 shell 运行。**在宿主机第二个终端**查找容器 shell 的宿主机 PID：
+
+```bash
+sudo ps -eo pid,ppid,args --forest
+```
+
+找到带有 `--fork` 和 `--inside` 的 `unshare` 进程，记下它的 PID。例如以下输出中，`17802` 是启动器的 PID：
+
+```text
+root  17802  17801 ... unshare --mount --uts --ipc --net --pid --fork --kill-child ... --inside ... demo /bin/sh
+```
+
+**在宿主机第二个终端**查看该 `unshare` 的直接子进程，把 `17802` 换成实际 PID：
+
+```bash
+sudo ps -o pid,ppid,args --ppid 17802
+```
+
+输出中 `/bin/bash`（或启动时指定的 `/bin/sh`）对应的 `PID` 列就是容器 shell 的宿主机 PID，`PPID` 应为上述 `unshare` PID。`grep demo` 可能找不到 shell：shell 的命令行通常不包含 `demo`。如果容器已退出，就无法再查找该进程。
+
+将查到的 shell PID 填入下方变量，继续在**宿主机第二个终端**执行：
+
+```bash
+HOST_PID=12345  # 替换为实际的宿主机 PID
+sudo readlink /proc/1/ns/{pid,uts,mnt,net,ipc}
+sudo readlink /proc/$HOST_PID/ns/{pid,uts,mnt,net,ipc}
+sudo grep '^NSpid:' /proc/$HOST_PID/status
+hostname
+sudo readlink /proc/$HOST_PID/root
+```
+
+两组 namespace 编号应不同；`NSpid` 显示各层 PID，最后一项通常是容器内的 1。不要把容器内 PID 1 当成宿主机 PID。宿主机 hostname 不变，进程的根目录指向 rootfs。
+
+`sudo grep '^NSpid:' /proc/$HOST_PID/status` 从进程状态文件中筛选 `NSpid` 行；`^` 表示匹配行首。例如，宿主机上 PID 为 `17805` 的容器初始 shell 可能显示：
+
+```text
+NSpid:  17805  1
+```
+
+这两个数字是**同一个进程**在不同层级 PID namespace 中的 PID：宿主机看到 `17805`，容器内看到 `1`。如果还有更深层的嵌套 PID namespace，后面会继续列出对应 PID。具体数字以实际运行结果为准。
+
+### 为什么 unshare 和容器 shell 的 PID namespace 不同？
+
+以一次运行 `/bin/sh` 后又在容器内启动 `bash` 为例，宿主机看到的进程树可以是：
+
+```text
+17802  unshare ... --fork ... --inside ... /bin/sh
+17805  └─ /bin/sh
+17811      └─ bash
+```
+
+`17802` 是 `unshare` 启动器，`17805` 是它创建的子进程，最终通过 `exec chroot` 运行 `/bin/sh`；`17811` 是该 shell 启动的 Bash。`exec` 替换进程中的程序，不创建新进程，因此初始 shell 保留宿主机 PID `17805`。
+
+例如，**在宿主机终端**查看这两个进程：
+
+```bash
+sudo readlink /proc/17802/ns/{pid,uts,mnt,net,ipc}
+sudo readlink /proc/17805/ns/{pid,uts,mnt,net,ipc}
+```
+
+可能看到 `uts`、`mnt`、`net`、`ipc` 的编号相同，而 `pid` 不同。这是因为 `unshare --pid` 创建的 PID namespace 用于**之后创建的子进程**，调用 `unshare` 的进程自身仍留在原 PID namespace；`--fork` 随后创建的子进程才进入新 PID namespace，成为其中的 PID 1。相比之下，此处创建的 UTS、mount、network 和 IPC namespace 会供 `unshare` 进程自身使用，并由子进程继承。因此 `17802` 的 PID namespace 可以与宿主机 PID 1 相同，但其他四项已经是新的。
+
+可以在**宿主机终端**对照 `sudo readlink /proc/1/ns/pid`，以及 `sudo readlink /proc/17802/ns/pid_for_children`：后者通常与 `17805` 的 `ns/pid` 相同。示例 PID 和 namespace 编号每次运行都可能不同，实际检查时请替换。进程可以同时在宿主机 PID namespace 和嵌套的 PID namespace 中拥有不同 PID；宿主机看到的 `17805` 在容器内通常是 `1`。
+
+**在第一个终端的容器 shell 内**执行：
+
+```bash
+hostname                # demo
+echo $$                 # 直接启动的 shell 通常为 1
+ls /proc                # 容器的 PID 视图
+cat /proc/self/mountinfo # 容器的挂载视图
+cat /proc/net/dev       # 容器的网络接口
+```
+
+本版本不配置网卡和路由，也不启用 loopback。**在宿主机第二个终端**对照挂载视图：
+
+```bash
+sudo cat "/proc/$HOST_PID/mountinfo"
+sudo cat /proc/1/mountinfo
+```
+
+检查完成后，在容器 shell 输入 `exit`。
+
+## 清理
+
+在**容器 shell**中输入 `exit`，前台命令结束；当相关进程全部退出后，脚本创建的 namespace 和其中的挂载随之释放。可以在**宿主机终端**用 `ps -eo pid,ppid,args --forest` 确认对应的 `unshare` 和容器进程已退出。
+
+如果会话异常中断，先在宿主机查找该实例的进程；确认 PID 后，可用 `sudo kill <PID>` 结束对应的 `unshare` 进程。脚本使用 `--kill-child`，会在 `unshare` 退出时向其子进程发送信号；再检查是否仍有属于该实例的进程。不要对未确认的 PID 操作。
+
+rootfs 是持久目录，不会自动删除。如果不再需要，确认其中没有要保留的数据且没有进程或挂载仍在使用后，在**宿主机终端**删除实验目录，例如 `sudo rm -rf -- "$HOME/tbox/rootfs"`。该操作会永久删除 rootfs 内的文件；第二、三步也可能使用它。
+
+## 限制与排查
+
+- `Operation not permitted`：检查 root 权限以及内核、宿主机或外层容器对 namespace 和挂载的限制。
+- `unshare: failed to execute ... Permission denied`：检查上面的执行权限，以及仓库所在文件系统是否以 `noexec` 挂载。
+- 程序存在但无法执行：检查 rootfs 架构、解释器和动态库；缺少工具时需提前安装。
+- 不设置 cgroup 限制、网络连接或持久状态。用户命令直接作为 PID 1，没有专门的 init 转发信号和回收孤儿进程。
+- 当前仅做过语法检查，尚未在 Linux 验证实际 namespace 和挂载行为。
